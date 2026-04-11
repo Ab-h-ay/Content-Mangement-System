@@ -16,8 +16,10 @@ spec:
     spec:
       containers:
         - name: frontend
-          image: cms-frontend:latest
-          imagePullPolicy: IfNotPresent
+          # CI/CD substitutes ${FRONTEND_IMAGE} with the real ECR URI before applying.
+          # Format: <account-id>.dkr.ecr.<region>.amazonaws.com/cms-devops-frontend:<git-sha>
+          image: ${FRONTEND_IMAGE}
+          imagePullPolicy: Always
           ports:
             - containerPort: 5173
           env:

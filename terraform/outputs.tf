@@ -1,29 +1,35 @@
-output "instance_public_ip" {
-  description = "Public IP address of the CMS server"
-  value       = aws_instance.cms_server.public_ip
+output "cluster_name" {
+  description = "EKS cluster name"
+  value       = aws_eks_cluster.main.name
 }
 
-output "instance_public_dns" {
-  description = "Public DNS of the CMS server"
-  value       = aws_instance.cms_server.public_dns
+output "cluster_endpoint" {
+  description = "EKS cluster API server endpoint"
+  value       = aws_eks_cluster.main.endpoint
 }
 
-output "frontend_url" {
-  description = "URL to access the CMS frontend"
-  value       = "http://${aws_instance.cms_server.public_ip}:5173"
+output "configure_kubectl" {
+  description = "Run this command to configure kubectl to talk to your EKS cluster"
+  value       = "aws eks update-kubeconfig --region ${var.aws_region} --name ${aws_eks_cluster.main.name}"
 }
 
-output "backend_url" {
-  description = "URL to access the backend API"
-  value       = "http://${aws_instance.cms_server.public_ip}:8000"
+output "aws_account_id" {
+  description = "Your AWS account ID (needed to build ECR image URIs)"
+  value       = data.aws_caller_identity.current.account_id
 }
 
-output "swagger_docs_url" {
-  description = "URL to access Swagger API docs"
-  value       = "http://${aws_instance.cms_server.public_ip}:8000/docs"
+output "ecr_backend_uri" {
+  description = "ECR repository URI for the backend image"
+  value       = aws_ecr_repository.backend.repository_url
 }
 
-output "ssh_command" {
-  description = "SSH command to connect to the server"
-  value       = "ssh -i ~/.ssh/${var.key_pair_name}.pem ec2-user@${aws_instance.cms_server.public_ip}"
+output "ecr_frontend_uri" {
+  description = "ECR repository URI for the frontend image"
+  value       = aws_ecr_repository.frontend.repository_url
 }
+
+output "ecr_login_command" {
+  description = "Run this command to authenticate Docker with ECR"
+  value       = "aws ecr get-login-password --region ${var.aws_region} | docker login --username AWS --password-stdin ${data.aws_caller_identity.current.account_id}.dkr.ecr.${var.aws_region}.amazonaws.com"
+}
+

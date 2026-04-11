@@ -1,18 +1,26 @@
-# Deployment Guide — AWS EC2 with Terraform
+# Deployment Guide — AWS EKS with Terraform
 
-This guide covers provisioning AWS infrastructure with Terraform and deploying the CMS using Docker Compose.
+This guide covers provisioning an **EKS (Elastic Kubernetes Service)** cluster on AWS using Terraform,
+pushing Docker images to **ECR (Elastic Container Registry)**, and deploying the CMS to Kubernetes.
+
+> **Architecture summary**
+> - Terraform creates: VPC → ECR repos → EKS cluster → Node group
+> - GitHub Actions builds Docker images and pushes them to ECR
+> - `kubectl apply` deploys the images to the EKS cluster
+> - A Kubernetes `LoadBalancer` service exposes the frontend via an AWS ELB
 
 ---
 
 ## Prerequisites
 
-Install these tools on your local machine before starting:
+Install all of these before starting:
 
-| Tool | Install |
-|------|---------|
-| Terraform ≥ 1.5 | https://developer.hashicorp.com/terraform/install |
-| AWS CLI v2 | https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html |
-| AWS Account | https://aws.amazon.com/free/ |
+| Tool | Minimum version | Install |
+|------|----------------|---------|
+| Terraform | ≥ 1.5 | https://developer.hashicorp.com/terraform/install |
+| AWS CLI | v2 | https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html |
+| kubectl | any recent | https://kubernetes.io/docs/tasks/tools/ |
+| Docker | any recent | https://docs.docker.com/get-docker/ |
 
 ---
 
@@ -35,148 +43,215 @@ aws sts get-caller-identity
 
 ---
 
-## Step 2 — Create an EC2 Key Pair (for SSH)
+## Step 2 — Provision Infrastructure with Terraform
+
+Terraform creates the VPC, ECR repos, EKS cluster, and worker nodes.
 
 ```bash
-# Create key pair and save the private key
-aws ec2 create-key-pair \
-  --key-name cms-key \
-  --query 'KeyMaterial' \
-  --output text > ~/.ssh/cms-key.pem
-
-# Set correct permissions
-chmod 400 ~/.ssh/cms-key.pem
-```
-
----
-
-## Step 3 — Run Terraform
-
-```bash
-# Navigate to terraform directory
+# Navigate to the terraform directory
 cd terraform
 
-# 1. Initialize — downloads AWS provider plugin
+# 1. Initialize — downloads the AWS provider plugin
 terraform init
 
-# 2. Plan — preview what will be created (no changes made yet)
-terraform plan -var="key_pair_name=cms-key"
+# 2. Plan — preview what will be created (no changes yet)
+terraform plan
 
-# 3. Apply — create the actual resources on AWS
-terraform apply -var="key_pair_name=cms-key"
+# 3. Apply — create all resources on AWS (~12–15 minutes for EKS)
+terraform apply
 # Type 'yes' when prompted
 ```
 
-Terraform will output:
+After `apply` completes, Terraform prints the outputs you need for the next steps:
+
 ```
-instance_public_ip  = "13.xx.xx.xx"
-frontend_url        = "http://13.xx.xx.xx:5173"
-backend_url         = "http://13.xx.xx.xx:8000"
-swagger_docs_url    = "http://13.xx.xx.xx:8000/docs"
-ssh_command         = "ssh -i ~/.ssh/cms-key.pem ec2-user@13.xx.xx.xx"
+cluster_name        = "cms-eks-cluster"
+cluster_endpoint    = "https://..."
+configure_kubectl   = "aws eks update-kubeconfig --region ap-south-1 --name cms-eks-cluster"
+aws_account_id      = "123456789012"
+ecr_backend_uri     = "123456789012.dkr.ecr.ap-south-1.amazonaws.com/cms-devops-backend"
+ecr_frontend_uri    = "123456789012.dkr.ecr.ap-south-1.amazonaws.com/cms-devops-frontend"
+ecr_login_command   = "aws ecr get-login-password ..."
 ```
+
+> **Cost note**: EKS control plane costs ~$0.10/hour. Worker nodes (t3.small) cost ~$0.023/hour each.
+> Approximately **$2.50/day** for 1 node. Always tear down when not in use.
 
 ---
 
-## Step 4 — Wait for Bootstrap to Complete
+## Step 3 — Configure kubectl
 
-The EC2 instance runs a startup script that installs Docker and deploys the app.
-This takes **3–5 minutes** after `terraform apply` finishes.
+Run the command shown in the `configure_kubectl` output:
 
-Check progress via SSH:
 ```bash
-ssh -i ~/.ssh/cms-key.pem ec2-user@<YOUR_IP>
+aws eks update-kubeconfig --region ap-south-1 --name cms-eks-cluster
+```
 
-# Watch the deploy log
-tail -f /var/log/cms-deploy.log
-
-# Check running containers
-docker ps
+Verify the cluster is reachable:
+```bash
+kubectl get nodes
+# Should show 1 worker node in Ready state
 ```
 
 ---
 
-## Step 5 — Access the Application
+## Step 4 — Build and Push Docker Images to ECR
 
-Once containers are running:
+```bash
+# Authenticate Docker with ECR (run the ecr_login_command from Terraform output)
+aws ecr get-login-password --region ap-south-1 | \
+  docker login --username AWS --password-stdin <ACCOUNT_ID>.dkr.ecr.ap-south-1.amazonaws.com
+
+# Set your ECR URIs (use values from Terraform output)
+BACKEND_IMAGE=<ACCOUNT_ID>.dkr.ecr.ap-south-1.amazonaws.com/cms-devops-backend:latest
+FRONTEND_IMAGE=<ACCOUNT_ID>.dkr.ecr.ap-south-1.amazonaws.com/cms-devops-frontend:latest
+
+# Build images
+docker build -f docker/Dockerfile.backend  -t $BACKEND_IMAGE ./backend
+docker build -f docker/Dockerfile.frontend -t $FRONTEND_IMAGE ./frontend
+
+# Push to ECR
+docker push $BACKEND_IMAGE
+docker push $FRONTEND_IMAGE
+```
+
+---
+
+## Step 5 — Deploy to Kubernetes
+
+```bash
+# Substitute ECR image URIs into the manifests, then apply
+export BACKEND_IMAGE=<ACCOUNT_ID>.dkr.ecr.ap-south-1.amazonaws.com/cms-devops-backend:latest
+export FRONTEND_IMAGE=<ACCOUNT_ID>.dkr.ecr.ap-south-1.amazonaws.com/cms-devops-frontend:latest
+
+envsubst < kubernetes/backend-deployment.yaml  | kubectl apply -f -
+envsubst < kubernetes/frontend-deployment.yaml | kubectl apply -f -
+kubectl apply -f kubernetes/backend-service.yaml
+kubectl apply -f kubernetes/frontend-service.yaml
+```
+
+Check the deployment:
+```bash
+kubectl get pods                # All pods should reach Running state
+kubectl get deployments         # READY should show 1/1
+kubectl get services            # Look for frontend EXTERNAL-IP
+```
+
+---
+
+## Step 6 — Access the Application
+
+The frontend service is type `LoadBalancer`. AWS creates an ELB — get its DNS name:
+
+```bash
+kubectl get service cms-frontend-service
+# EXTERNAL-IP column shows the ELB DNS name (may take 1–2 min to appear)
+```
 
 | Service | URL |
 |---------|-----|
-| Frontend | http://\<YOUR_IP\>:5173 |
-| Backend API | http://\<YOUR_IP\>:8000 |
-| Swagger Docs | http://\<YOUR_IP\>:8000/docs |
+| Frontend | `http://<ELB-DNS-NAME>` |
+| Backend API | `http://<backend-pod-IP>:8000` (internal only) |
+| Swagger Docs | via `kubectl port-forward` (see Troubleshooting) |
 
-Login: **admin / admin123**
+Login with: **admin / admin123**
 
 ---
 
-## Step 6 — Tear Down (Save AWS Costs)
+## Step 7 — CI/CD via GitHub Actions (Automated Deployment)
 
-When you're done, destroy all resources to avoid charges:
+After the initial manual setup, every push to `main` triggers an automated pipeline that:
+1. Builds and tests the app
+2. Pushes Docker images to ECR
+3. Deploys to EKS automatically
+
+**Add these GitHub Secrets** (Settings → Secrets and variables → Actions):
+
+| Secret | Value |
+|--------|-------|
+| `AWS_ACCESS_KEY_ID` | Your IAM access key |
+| `AWS_SECRET_ACCESS_KEY` | Your IAM secret key |
+| `AWS_REGION` | `ap-south-1` |
+| `EKS_CLUSTER_NAME` | `cms-eks-cluster` |
+
+Push to `main` to trigger the full deploy pipeline.
+
+---
+
+## Step 8 — Tear Down (Avoid AWS Charges)
+
+Delete Kubernetes resources first, then destroy Terraform infrastructure:
 
 ```bash
+# Remove deployments and services from EKS
+kubectl delete -f kubernetes/
+
+# Destroy all AWS resources (VPC, ECR, EKS, nodes)
 cd terraform
-terraform destroy -var="key_pair_name=cms-key"
+terraform destroy
 # Type 'yes' when prompted
 ```
 
-This deletes the EC2 instance, VPC, Security Group, and all associated resources.
-
----
-
-## Optional — Use a tfvars file (avoids typing flags every time)
-
-Create `terraform/terraform.tfvars` (already git-ignored):
-```hcl
-key_pair_name    = "cms-key"
-aws_region       = "ap-south-1"
-instance_type    = "t2.micro"
-allowed_ssh_cidr = "YOUR.IP.ADDRESS/32"  # restrict SSH to your IP
-```
-
-Then run without flags:
-```bash
-terraform plan
-terraform apply
-```
+> **Important**: Empty the ECR repositories before `terraform destroy`, or deletion will fail.
+> In AWS Console → ECR → select repo → Delete all images → then run `terraform destroy`.
 
 ---
 
 ## Architecture Created by Terraform
 
 ```
-AWS Account
+AWS Account (ap-south-1)
 └── VPC (10.0.0.0/16)
     ├── Internet Gateway
-    ├── Public Subnet (10.0.1.0/24)
-    │   └── EC2 t2.micro (Amazon Linux 2023)
-    │       ├── Docker → cms_backend  (port 8000)
-    │       └── Docker → cms_frontend (port 5173)
-    └── Security Group
-        ├── Inbound: 22  (SSH)
-        ├── Inbound: 80  (HTTP)
-        ├── Inbound: 8000 (API)
-        ├── Inbound: 5173 (Frontend)
-        └── Outbound: ALL
+    ├── Public Subnet A (10.0.1.0/24) — ap-south-1a
+    ├── Public Subnet B (10.0.2.0/24) — ap-south-1b
+    │
+    ├── EKS Control Plane (AWS managed — no EC2 for this)
+    │   └── Kubernetes API server, etcd, scheduler (all managed by AWS)
+    │
+    ├── EKS Node Group
+    │   └── EC2 t3.small worker nodes (1–3 nodes, auto-scaling)
+    │       ├── Pod: cms-backend  (port 8000, ClusterIP)
+    │       └── Pod: cms-frontend (port 5173, LoadBalancer → ELB)
+    │
+    └── ECR Repositories
+        ├── cms-devops-backend
+        └── cms-devops-frontend
 ```
 
 ---
 
 ## Troubleshooting
 
-**Containers not running after 5 min?**
+**Pods stuck in `Pending` state?**
 ```bash
-ssh -i ~/.ssh/cms-key.pem ec2-user@<IP>
-sudo cat /var/log/cloud-init-output.log   # full bootstrap log
-docker ps -a                               # show all containers incl. stopped
-docker logs cms_backend                    # backend logs
+kubectl describe pod <pod-name>
+# Look for "Events" at the bottom — usually image pull failure or resource limits
 ```
 
-**Port not accessible?**
-- Check Security Group inbound rules in AWS Console
-- Ensure the instance is in a public subnet with an Internet Gateway
-
-**"Permission denied" on SSH?**
+**Image pull error (`ImagePullBackOff`)?**
+- Make sure you pushed the image to ECR before deploying
+- Verify the node IAM role has `AmazonEC2ContainerRegistryReadOnly` policy attached
 ```bash
-chmod 400 ~/.ssh/cms-key.pem
+kubectl describe pod <pod-name> | grep -A5 Events
 ```
+
+**Access Swagger docs from local machine:**
+```bash
+kubectl port-forward deployment/cms-backend 8000:8000
+# Open http://localhost:8000/docs in your browser
+```
+
+**`envsubst` not found on macOS/Linux?**
+```bash
+# macOS:
+brew install gettext && brew link --force gettext
+
+# Ubuntu/Debian:
+sudo apt-get install -y gettext
+```
+
+**ELB DNS not appearing after `kubectl get service`?**
+- Wait 2–3 minutes — AWS ELB provisioning takes time
+- Check Events: `kubectl describe service cms-frontend-service`
+

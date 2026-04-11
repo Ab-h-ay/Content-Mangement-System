@@ -10,20 +10,27 @@ variable "project_name" {
   default     = "cms-devops"
 }
 
-variable "instance_type" {
-  description = "EC2 instance type"
+variable "cluster_name" {
+  description = "Name of the EKS cluster"
   type        = string
-  default     = "t2.micro"   # Free-tier eligible
+  default     = "cms-eks-cluster"
 }
 
-variable "key_pair_name" {
-  description = "Name of an existing EC2 Key Pair for SSH access"
+variable "node_instance_type" {
+  description = "EC2 instance type for EKS worker nodes (t3.small minimum recommended)"
   type        = string
-  # Set via: export TF_VAR_key_pair_name="your-key-name"
+  default     = "t3.small"   # 2 vCPU, 2 GB RAM — t2.micro is too small for EKS
 }
 
-variable "allowed_ssh_cidr" {
-  description = "CIDR block allowed to SSH into the server (use your IP)"
-  type        = string
-  default     = "0.0.0.0/0"  # Restrict to your IP in production!
+variable "desired_node_count" {
+  description = "Number of EKS worker nodes"
+  type        = number
+  default     = 1   # Keep at 1 to minimise cost during learning
 }
+
+variable "kubernetes_version" {
+  description = "Kubernetes version for the EKS cluster"
+  type        = string
+  default     = "1.29"
+}
+

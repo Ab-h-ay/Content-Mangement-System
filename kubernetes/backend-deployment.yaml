@@ -16,8 +16,10 @@ spec:
     spec:
       containers:
         - name: backend
-          image: cms-backend:latest
-          imagePullPolicy: IfNotPresent
+          # CI/CD substitutes ${BACKEND_IMAGE} with the real ECR URI before applying.
+          # Format: <account-id>.dkr.ecr.<region>.amazonaws.com/cms-devops-backend:<git-sha>
+          image: ${BACKEND_IMAGE}
+          imagePullPolicy: Always
           ports:
             - containerPort: 8000
           env:
